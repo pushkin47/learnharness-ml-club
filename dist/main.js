@@ -129,7 +129,15 @@ export function activate(ctx) {
           await navigator.clipboard.writeText(text);
           return true;
         } catch {
-          return false;
+          // Запасной путь, если окно не дало доступа к буферу: выделить скрытое поле и скопировать.
+          const area = el("textarea", { readonly: true, style: "position:fixed;left:-9999px;top:0" });
+          area.value = text;
+          document.body.append(area);
+          area.select();
+          let ok = false;
+          try { ok = document.execCommand("copy"); } catch { ok = false; }
+          area.remove();
+          return ok;
         }
       }
 

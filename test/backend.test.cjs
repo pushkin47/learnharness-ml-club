@@ -97,6 +97,8 @@ test("привязка: код, опрос, токен только в .env.mlcl
   assert.deepEqual({ ...s2, site: "" }, { site: "", connected: true, name: "Ученик", device: "LearnHarness, Mac", pending: null, error: null });
   assert.ok(ctx.tools && ctx.instructions, "после привязки инструменты есть");
   assert.deepEqual(ctx.tools.create({ chatId: "c", agent: "teacher" }).map((x) => x.name), ["club_week", "club_topic", "club_progress", "club_guide"]);
+  assert.deepEqual(ctx.tools.agents, ["prober", "teacher", "practice"], "урок начинается с prober");
+  assert.deepEqual(ctx.instructions.agents, ["prober", "teacher", "practice"]);
 
   const file = path.join(ctx.dataDirectory, TOKEN_FILE);
   if (process.platform !== "win32") assert.equal(fs.statSync(file).mode & 0o777, 0o600);

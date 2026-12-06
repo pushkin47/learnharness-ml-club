@@ -102,6 +102,9 @@ function removeToken(dataDirectory) {
 
 /* ---------- сервис клуба ---------- */
 
+// Урок начинается с фазы prober (выяснить, что знает ученик), поэтому инструменты нужны и ему.
+const AGENTS = ["prober", "teacher", "practice"];
+
 const INSTRUCTIONS = [
   "Подключён плагин «Клуб Учим ML»: ученик занимается в учебном клубе ml.llm-validator.com.",
   "Если ученик просит занятие клуба или называет тему клуба, возьми её инструментами club_week и club_topic; прогресс даёт club_progress, гайды клуба club_guide.",
@@ -181,7 +184,7 @@ function createClub(ctx, deps = {}) {
       },
     });
     const offTools = ctx.registerTools({
-      agents: ["teacher", "practice"],
+      agents: AGENTS,
       create: () => [
         tool("club_week", "Клуб: темы недели", "Темы текущей недели ученика в клубе «Учим ML» со статусами и минутами. Только чтение.",
           { type: "object", properties: {}, additionalProperties: false }, () => api.week()),
@@ -195,7 +198,7 @@ function createClub(ctx, deps = {}) {
           (i) => api.guide(i.slug)),
       ],
     });
-    const offText = ctx.registerInstructions({ agents: ["teacher", "practice"], text: INSTRUCTIONS });
+    const offText = ctx.registerInstructions({ agents: AGENTS, text: INSTRUCTIONS });
     agentOff = () => { offTools(); offText(); };
   }
   function unregisterAgent() {
