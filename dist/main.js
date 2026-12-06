@@ -154,7 +154,8 @@ export function activate(ctx) {
 
       function viewTopic(s, t) {
         const box = el("section", { class: "mlc-card" },
-          button("← К неделе", async () => { state.topic = null; }, "mlc-ghost"),
+          // После записи неделя сброшена (write): статусы и минуты в ней устарели, берём свежую.
+          button("← К неделе", async () => { state.topic = null; if (!state.week) state.week = await call("week"); }, "mlc-ghost"),
           el("div", { class: "mlc-muted", text: t.brick }),
           el("h2", { text: t.title }));
         if (t.description) box.append(el("p", { text: t.description }));
