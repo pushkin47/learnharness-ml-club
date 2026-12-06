@@ -101,9 +101,12 @@ const realFetch = self.fetch.bind(self);
 let files = null;
 // Pyodide сам запрашивает wasm и стандартную библиотеку: отдаём сверенные копии из памяти.
 self.fetch = async (input, init) => {
-  const url = typeof input === "string" ? input : input.url;
+  // Pyodide передаёт сюда объект URL (у него href, а не url): без этого запрос ушёл бы в сеть мимо сверки.
+  const url = typeof input === "string" ? input : input instanceof URL ? input.href : input && input.url;
   for (const name of ["pyodide.asm.wasm", "python_stdlib.zip"]) {
-    if (url === BASE + name && files) return new Response(files[name].slice(0), { headers: { "content-type": name.endsWith(".wasm") ? "application/wasm" : "application/zip" } });
+    if (url !== BASE + name) continue;
+    if (!files) throw new Error("нет сверенного файла " + name);
+    return new Response(files[name].slice(0), { headers: { "content-type": name.endsWith(".wasm") ? "application/wasm" : "application/zip" } });
   }
   return realFetch(input, init);
 };
@@ -182,6 +185,8 @@ parent.postMessage({ type: "boot" }, "*");
 /** Песочница Python: один кадр на страницу «Клуб». По тайм-ауту кадр удаляется вместе с worker и создаётся заново. */
 function pySandbox(site, host) {
   let frame = null, booted = null, loaded = false, waiter = null;
+  // Пакеты, уже загруженные в этот кадр: новые грузятся под тайм-аутом загрузки, а не прогона.
+  let pkgs = new Set();
   function onMessage(e) {
     if (!frame || e.source !== frame.contentWindow || !e.data || typeof e.data !== "object") return;
     if (e.data.type === "boot") return booted && booted.resolve();
@@ -190,7 +195,7 @@ function pySandbox(site, host) {
   window.addEventListener("message", onMessage);
   function kill() {
     if (frame) frame.remove();
-    frame = null; booted = null; loaded = false; waiter = null;
+    frame = null; booted = null; loaded = false; waiter = null; pkgs = new Set();
   }
   function spawn() {
     kill();
@@ -220,10 +225,11 @@ function pySandbox(site, host) {
     async run(code, tests, packages, onLoading) {
       if (!frame) spawn();
       await Promise.race([booted.promise, new Promise((_, rej) => setTimeout(() => rej(new Error("Песочница Python не запустилась")), 10_000))]);
-      if (!loaded) {
+      if (!loaded || packages.some((p) => !pkgs.has(p))) {
         if (onLoading) onLoading();
         await ask({ type: "load", packages }, PY_LOAD_MS, "Python не загрузился за две минуты. Проверьте интернет и запустите ещё раз");
         loaded = true;
+        for (const p of packages) pkgs.add(p);
       }
       const r = await ask({ type: "run", code, tests: tests.map((t) => ({ name: t.name, code: t.code, hint: t.hint })), packages }, PY_RUN_MS + 2000,
         `Код работал дольше ${PY_RUN_MS / 1000} секунд и был остановлен. Проверьте, нет ли бесконечного цикла`);
@@ -435,7 +441,8 @@ export function activate(ctx) {
 
       /** Сдать часть кнопкой ученика и показать свежее состояние задания с сайта. */
       async function send(exId, partId, answer, recheck) {
-        const r = await call(recheck ? "recheck" : "submit", recheck ? { id: exId, part: partId } : { id: exId, part: partId, answer });
+        // Для перепроверки answer: ответ, который ждёт проверки; по нему плагин держит ключ повтора.
+        const r = await call(recheck ? "recheck" : "submit", recheck ? { id: exId, part: partId, mark: JSON.stringify(answer ?? null) } : { id: exId, part: partId, answer });
         const fresh = await call("exercise", { id: exId });
         if (fresh) state.exercise = fresh;
         state.week = null;
@@ -524,7 +531,7 @@ export function activate(ctx) {
             state.note = "Проверяем, до 25 секунд…"; render();
             await send(exId, p.id, d.text);
           }, "mlc-primary"),
-          st.pending ? button("Проверить ещё раз", async () => { state.note = "Проверяем, до 25 секунд…"; render(); await send(exId, p.id, null, true); }) : null));
+          st.pending ? button("Проверить ещё раз", async () => { state.note = "Проверяем, до 25 секунд…"; render(); await send(exId, p.id, st.last && st.last.answer, true); }) : null));
         return box;
       }
 

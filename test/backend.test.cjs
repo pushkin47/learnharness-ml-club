@@ -250,7 +250,7 @@ test("сдача задания: ключ сохраняется при обры
   assert.match(keys[0], /^[A-Za-z0-9_-]{16,64}$/);
   await assert.rejects(club.handlers.recheck({ id: "ex-1", part: "w" }), /Нет ответа, который ждёт проверки/);
   await assert.rejects(club.handlers.submit({ id: "../me", part: "q", answer: 1 }), new RegExp(MESSAGES.bad_request));
-  await assert.rejects(club.handlers.submit({ id: "ex-1", part: "q", answer: "x".repeat(30000) }), /слишком длинный/);
+  await assert.rejects(club.handlers.submit({ id: "ex-1", part: "q", answer: "x".repeat(70000) }), /слишком длинный/);
   const names = ctx.tools.create({ chatId: "c", agent: "teacher" }).map((x) => x.name);
   assert.ok(!names.some((n) => /submit|recheck|exercise/.test(n)), "у агента нет инструментов сдачи");
 });
@@ -265,4 +265,42 @@ test("песочница Python: кадр без allow-same-origin, сеть т�
     assert.match(src, new RegExp(`"${f.replace(/\./g, "\\.")}": "[0-9a-f]{64}"`), f);
   }
   assert.ok(!/innerHTML|insertAdjacentHTML|document\.write/.test(src), "страница не вставляет HTML");
+});
+
+test("адрес сайта: в хосте нет кавычек и скобок (он попадает в CSP песочницы)", () => {
+  assert.equal(siteFrom({ MLCLUB_SITE: 'https://evil".example' }), "https://ml.llm-validator.com");
+  assert.equal(siteFrom({ MLCLUB_SITE: "https://a<b.example" }), "https://ml.llm-validator.com");
+  assert.equal(siteFrom({ MLCLUB_SITE: "https://staging.example:8443/x" }), "https://staging.example:8443/x");
+});
+
+test("перепроверка: ключ повтора привязан к ответу", async () => {
+  const keys = [];
+  const { club } = await connected({ "POST /exercises/ex-1/parts/w/recheck": (init) => { keys.push(JSON.parse(init.body).key); return [500, { error: "server_error" }]; } });
+  await assert.rejects(club.handlers.recheck({ id: "ex-1", part: "w", mark: '"A"' }));
+  await assert.rejects(club.handlers.recheck({ id: "ex-1", part: "w", mark: '"A"' }));
+  await assert.rejects(club.handlers.recheck({ id: "ex-1", part: "w", mark: '"B"' }));
+  assert.equal(keys[0], keys[1], "тот же ответ после сбоя: тот же ключ");
+  assert.notEqual(keys[1], keys[2], "другой ответ: другой ключ");
+});
+
+test("песочница Python: wasm и stdlib только из сверенной копии, в том числе когда Pyodide передаёт объект URL", async () => {
+  const vm = require("node:vm");
+  const src = fs.readFileSync(path.join(__dirname, "../dist/main.js"), "utf8");
+  const m = src.match(/function workerSource\(base\) \{[\s\S]*?\n\}\n(?=\nfunction sandboxDoc)/);
+  assert.ok(m, "workerSource не найден");
+  const workerSource = new Function("PY_HARNESS", m[0] + "; return workerSource;")("");
+  const BASE = "https://site.example/pyodide/314.0.8/";
+  const net = [];
+  const self = { fetch: async (input) => { net.push(String(input && input.url ? input.url : input)); return new Response("из сети"); }, postMessage() {} };
+  vm.runInContext(workerSource(BASE), vm.createContext({ self, URL, Blob, Response, TextDecoder, console, Promise }));
+  // До передачи сверенных файлов запрос ядра падает, а не уходит в сеть.
+  await assert.rejects(self.fetch(new URL(BASE + "pyodide.asm.wasm"), {}), /нет сверенного файла/);
+  const good = new TextEncoder().encode("сверенная копия").buffer;
+  await self.onmessage({ data: { type: "files", files: { "pyodide.asm.wasm": good, "python_stdlib.zip": good } } });
+  for (const name of ["pyodide.asm.wasm", "python_stdlib.zip"]) {
+    // Так запрашивает Pyodide 314.0.8 (browser_getBinaryResponse): fetch(new URL(...), {}).
+    assert.equal(await (await self.fetch(new URL(BASE + name), {})).text(), "сверенная копия");
+    assert.equal(await (await self.fetch(BASE + name)).text(), "сверенная копия");
+  }
+  assert.deepEqual(net, []);
 });

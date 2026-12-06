@@ -19,7 +19,8 @@ const REQUEST_TIMEOUT_MS = 20_000;
 /** Сдача части: проверка нейросетью на сайте до 25 с, nginx ждёт 60 с. */
 const SUBMIT_TIMEOUT_MS = 55_000;
 const PART_RE = /^[\w-]{1,20}$/;
-const MAX_ANSWER = 25_000;
+// Сайт принимает решение до 20 000 знаков; с итогом тестов JSON заметно длиннее.
+const MAX_ANSWER = 60_000;
 const MAX_TOOL_TEXT = 24_000;
 const ID_RE = /^[\w-]{1,60}$/;
 
@@ -50,7 +51,8 @@ class ClubError extends Error {
 function siteFrom(env) {
   const raw = String(env.MLCLUB_SITE || "").trim().replace(/\/+$/, "");
   if (!raw) return DEFAULT_SITE;
-  if (/^https:\/\/[^\s/?#]+(\/[\w./-]*)?$/.test(raw) || /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?(\/[\w./-]*)?$/.test(raw)) return raw;
+  // Хост только буквы, цифры, точки и дефисы: адрес попадает в CSP песочницы Python (main.js).
+  if (/^https:\/\/[A-Za-z0-9.-]+(:\d+)?(\/[\w./-]*)?$/.test(raw) || /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?(\/[\w./-]*)?$/.test(raw)) return raw;
   return DEFAULT_SITE;
 }
 
@@ -359,13 +361,15 @@ function createClub(ctx, deps = {}) {
     submit: async (id, part, answer) => {
       const p = exPath(id, part);
       const json = JSON.stringify(answer === undefined ? null : answer);
-      if (json.length > MAX_ANSWER) throw new ClubError("site", "Ответ слишком длинный.");
+      if (json.length > MAX_ANSWER) throw new ClubError("site", "Ответ слишком длинный: сократите его.");
       const slot = `${id}/${part}/${crypto.createHash("sha256").update(json).digest("hex")}`;
       return once(slot, (key) => request("POST", p, { answer, key }, true, SUBMIT_TIMEOUT_MS));
     },
-    recheck: async (id, part) => {
+    recheck: async (id, part, mark) => {
       const p = `${exPath(id, part)}/recheck`;
-      return once(`${id}/${part}/recheck`, (key) => request("POST", p, { key }, true, SUBMIT_TIMEOUT_MS));
+      // Ключ повтора привязан к ответу, который ждёт проверки: перепроверка другого ответа идёт с новым ключом.
+      const m = crypto.createHash("sha256").update(String(mark ?? "")).digest("hex");
+      return once(`${id}/${part}/recheck/${m}`, (key) => request("POST", p, { key }, true, SUBMIT_TIMEOUT_MS));
     },
     guide: (slug) => {
       if (!/^[a-z0-9-]{1,80}$/.test(String(slug))) return Promise.reject(new ClubError("bad_request"));
@@ -399,7 +403,7 @@ function createClub(ctx, deps = {}) {
     exercise: safe((i) => api.exercise(i.id)),
     // Сдача задания: только кнопкой ученика на странице «Клуб». Агенту инструмента сдачи нет.
     submit: safe((i) => api.submit(i.id, i.part, i.answer)),
-    recheck: safe((i) => api.recheck(i.id, i.part)),
+    recheck: safe((i) => api.recheck(i.id, i.part, i.mark)),
   };
 
   function dispose() {
