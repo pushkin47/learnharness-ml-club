@@ -37,3 +37,4 @@
 .mlc-input, .mlc-area { border: 1px solid var(--border); border-radius: .5rem; background: var(--background); color: var(--foreground); padding: .45rem .6rem; font: inherit; max-width: 100%; }
 .mlc-area { width: 100%; min-height: 10rem; resize: vertical; box-sizing: border-box; }
 .mlc-chip { font-size: .8em; border: 1px solid var(--border); border-radius: 1rem; padding: 0 .5rem; margin-left: .5rem; }
+.mlc-mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .9em; tab-size: 4; }

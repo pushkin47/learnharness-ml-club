@@ -254,3 +254,15 @@ test("сдача задания: ключ сохраняется при обры
   const names = ctx.tools.create({ chatId: "c", agent: "teacher" }).map((x) => x.name);
   assert.ok(!names.some((n) => /submit|recheck|exercise/.test(n)), "у агента нет инструментов сдачи");
 });
+
+test("песочница Python: кадр без allow-same-origin, сеть только к /pyodide/, хэши всех файлов ядра", () => {
+  const src = fs.readFileSync(path.join(__dirname, "..", "dist", "main.js"), "utf8");
+  assert.match(src, /setAttribute\("sandbox", "allow-scripts"\)/);
+  assert.ok(!/allow-same-origin/.test(src), "кадр не получает origin приложения");
+  assert.match(src, /connect-src \$\{base\}`/, "сеть кадра только к папке Pyodide сайта");
+  assert.match(src, /default-src 'none'/);
+  for (const f of ["pyodide.mjs", "pyodide.asm.mjs", "pyodide.asm.wasm", "python_stdlib.zip", "pyodide-lock.json"]) {
+    assert.match(src, new RegExp(`"${f.replace(/\./g, "\\.")}": "[0-9a-f]{64}"`), f);
+  }
+  assert.ok(!/innerHTML|insertAdjacentHTML|document\.write/.test(src), "страница не вставляет HTML");
+});

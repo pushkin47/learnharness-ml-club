@@ -33,6 +33,211 @@ function safeUrl(url, site) {
 const extLink = (href, text, cls) => el("a", { href, target: "_blank", rel: "noopener noreferrer", class: cls }, text);
 const fmtTime = (ms) => new Date(ms).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" });
 
+/* ---------- Python для заданий с кодом ---------- */
+// Обычный Worker на странице плагина изоляции не даёт: он живёт на одном адресе с приложением. Поэтому код ученика
+// выполняется в скрытом <iframe sandbox="allow-scripts" srcdoc> (непрозрачный origin, без доступа к приложению)
+// со своим CSP: сеть только к /pyodide/<версия>/ сайта клуба, скрипты только встроенные и blob:. Внутри кадра worker,
+// его можно убить по тайм-ауту вместе с кадром. Файлы ядра Pyodide сверяются по sha256 ниже, колёса пакетов Pyodide
+// сверяет сам по своему lock-файлу (он тоже в списке). Версия и хэши совпадают с сайтом (public/py-harness.mjs,
+// scripts/fetch-pyodide.py); при обновлении Pyodide на сайте их нужно обновить здесь и выпустить новую версию плагина.
+const PYODIDE_VERSION = "314.0.8";
+const PYODIDE_SHA256 = {
+  "pyodide.mjs": "1bb8cc14f9405aaa7cd4e00c12edd0a8539de9cc026618d6ee5a9663f367dc70",
+  "pyodide.asm.mjs": "22514b8be6980e28a02c8b1d6387ce8dfe666fc4edf8d547cff5dce29ff4d972",
+  "pyodide.asm.wasm": "e14d49ceca9b4a0e274ea918f3a898de2d3880b6e5573a6cfe1a2267ecc70329",
+  "python_stdlib.zip": "2bd3394a145bfbbe5bbc9d9d6ab9136abbb986c6fef6c142b3a2962227aa5c28",
+  "pyodide-lock.json": "5dc2fc119108bc148c7457dc86e7675b5c87e1cafd420b9c34c1eaef7b36c010",
+};
+const PY_LOAD_MS = 120_000;
+const PY_RUN_MS = 10_000;
+
+// Копия обвязки сайта (public/py-harness.mjs): тесты должны проверяться так же, как на сайте.
+const PY_HARNESS = String.raw`
+import builtins, io, json, sys, traceback
+
+def __ml_fmt(e):
+    line = next((f.lineno for f in reversed(traceback.extract_tb(e.__traceback__)) if f.filename == "решение.py"), None)
+    return f"{type(e).__name__}: {e}" + (f" (строка {line})" if line else "")
+
+def __ml_run(code, tests_json):
+    tests = json.loads(tests_json)
+    # __source__: текст решения для тестов на устройство кода (например, «без циклов» через ast).
+    ns = {"__name__": "__main__", "__source__": code}
+    buf = io.StringIO()
+    old = (sys.stdout, sys.stderr, builtins.input)
+    def no_input(*a, **k):
+        raise RuntimeError("input() в заданиях не работает: задайте данные прямо в коде")
+    sys.stdout = sys.stderr = buf
+    builtins.input = no_input
+    res = {"error": None, "tests": []}
+    try:
+        try:
+            exec(compile(code, "решение.py", "exec"), ns)
+        except BaseException as e:
+            res["error"] = __ml_fmt(e)
+        else:
+            for t in tests:
+                try:
+                    exec(compile(t["code"], "тест", "exec"), dict(ns))
+                    res["tests"].append({"name": t["name"], "ok": True})
+                except AssertionError as e:
+                    res["tests"].append({"name": t["name"], "ok": False, "msg": str(e) or t.get("hint") or "проверка не прошла"})
+                except BaseException as e:
+                    res["tests"].append({"name": t["name"], "ok": False, "msg": __ml_fmt(e)})
+    finally:
+        sys.stdout, sys.stderr, builtins.input = old
+    res["stdout"] = buf.getvalue()[-4000:]
+    return json.dumps(res, ensure_ascii=False)
+`;
+
+/** Исходник классического worker внутри песочницы: Pyodide из уже сверенных файлов, пакеты, прогон тестов.
+ *  Worker из blob в кадре с непрозрачным origin не считается безопасным контекстом (нет crypto.subtle), а модульный
+ *  worker там не запускается (проверено в Electron LearnHarness), поэтому файлы ядра сверяет документ кадра. */
+function workerSource(base) {
+  return `
+const BASE = ${JSON.stringify(base)};
+const HARNESS = ${JSON.stringify(PY_HARNESS)};
+const realFetch = self.fetch.bind(self);
+let files = null;
+// Pyodide сам запрашивает wasm и стандартную библиотеку: отдаём сверенные копии из памяти.
+self.fetch = async (input, init) => {
+  const url = typeof input === "string" ? input : input.url;
+  for (const name of ["pyodide.asm.wasm", "python_stdlib.zip"]) {
+    if (url === BASE + name && files) return new Response(files[name].slice(0), { headers: { "content-type": name.endsWith(".wasm") ? "application/wasm" : "application/zip" } });
+  }
+  return realFetch(input, init);
+};
+const asModule = (name) => import(URL.createObjectURL(new Blob([files[name]], { type: "text/javascript" })));
+let ready = null;
+const imported = new Set();
+async function load(packages) {
+  if (!files) throw new Error("нет файлов Python");
+  ready ??= (async () => {
+    const [{ loadPyodide }, asm] = await Promise.all([asModule("pyodide.mjs"), asModule("pyodide.asm.mjs")]);
+    const lock = JSON.parse(new TextDecoder().decode(files["pyodide-lock.json"]));
+    return loadPyodide({ indexURL: BASE, packageBaseUrl: BASE, createPyodideModule: asm.default, lockFileContents: lock, stdout: () => {}, stderr: () => {} });
+  })().catch((e) => { ready = null; throw e; });
+  const py = await ready;
+  const need = packages.filter((p) => !imported.has(p));
+  if (need.length) {
+    await py.loadPackage(need, { messageCallback: () => {}, errorCallback: () => {} });
+    for (const p of need) { py.runPython("import " + p); imported.add(p); }
+  }
+  return py;
+}
+function runTests(py, code, tests) {
+  py.runPython(HARNESS);
+  const fn = py.globals.get("__ml_run");
+  try { return JSON.parse(fn(code, JSON.stringify(tests))); } finally { fn.destroy(); }
+}
+self.onmessage = async ({ data }) => {
+  if (data.type === "files") { files = data.files; return; }
+  let py;
+  try { py = await load(Array.isArray(data.packages) ? data.packages : []); }
+  catch (e) { return self.postMessage({ type: "error", message: "Python не загрузился: " + String((e && e.message) || e).slice(0, 300) }); }
+  if (data.type === "load") return self.postMessage({ type: "ready" });
+  try { self.postMessage({ type: "result", result: runTests(py, String(data.code), data.tests) }); }
+  catch (e) { self.postMessage({ type: "error", message: String((e && e.message) || e).slice(0, 500) }); }
+};`;
+}
+
+function sandboxDoc(site) {
+  const base = `${site}/pyodide/${PYODIDE_VERSION}/`;
+  const csp = `default-src 'none'; script-src 'unsafe-inline' blob: 'wasm-unsafe-eval'; worker-src blob:; connect-src ${base}`;
+  // «<» экранируем: строка «</script>» внутри данных разорвала бы кадр.
+  const js = (v) => JSON.stringify(v).replace(/</g, "\\u003c");
+  return `<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${csp}"><script>
+const BASE = ${js(base)};
+const HASH = ${js(PYODIDE_SHA256)};
+const hex = (buf) => [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+async function verified(name) {
+  const r = await fetch(BASE + name, { credentials: "omit" });
+  if (!r.ok) throw new Error(name + ": " + r.status);
+  const buf = await r.arrayBuffer();
+  if (hex(await crypto.subtle.digest("SHA-256", buf)) !== HASH[name]) throw new Error("файл " + name + " не совпал с ожидаемым");
+  return buf;
+}
+const w = new Worker(URL.createObjectURL(new Blob([${js(workerSource(base))}], { type: "text/javascript" })));
+w.onmessage = (e) => parent.postMessage(e.data, "*");
+w.onerror = (e) => { e.preventDefault(); parent.postMessage({ type: "error", message: "Python не запустился" }, "*"); };
+let sent = false;
+addEventListener("message", async (e) => {
+  if (e.source !== parent || !e.data || typeof e.data !== "object") return;
+  if (e.data.type === "load" && !sent) {
+    try {
+      const names = Object.keys(HASH);
+      const bufs = await Promise.all(names.map(verified));
+      w.postMessage({ type: "files", files: Object.fromEntries(names.map((n, i) => [n, bufs[i]])) }, bufs);
+      sent = true;
+    } catch (err) {
+      return parent.postMessage({ type: "error", message: "Python не загрузился: " + String((err && err.message) || err).slice(0, 300) }, "*");
+    }
+  }
+  w.postMessage(e.data);
+});
+parent.postMessage({ type: "boot" }, "*");
+</script>`;
+}
+
+/** Песочница Python: один кадр на страницу «Клуб». По тайм-ауту кадр удаляется вместе с worker и создаётся заново. */
+function pySandbox(site, host) {
+  let frame = null, booted = null, loaded = false, waiter = null;
+  function onMessage(e) {
+    if (!frame || e.source !== frame.contentWindow || !e.data || typeof e.data !== "object") return;
+    if (e.data.type === "boot") return booted && booted.resolve();
+    if (waiter) waiter(e.data);
+  }
+  window.addEventListener("message", onMessage);
+  function kill() {
+    if (frame) frame.remove();
+    frame = null; booted = null; loaded = false; waiter = null;
+  }
+  function spawn() {
+    kill();
+    let resolve;
+    booted = { promise: new Promise((r) => { resolve = r; }), resolve: () => resolve() };
+    frame = document.createElement("iframe");
+    frame.setAttribute("sandbox", "allow-scripts");
+    frame.setAttribute("aria-hidden", "true");
+    frame.style.display = "none";
+    frame.srcdoc = sandboxDoc(site);
+    host.append(frame);
+  }
+  function ask(msg, ms, timeoutText) {
+    return new Promise((resolve, reject) => {
+      const t = setTimeout(() => { kill(); reject(new Error(timeoutText)); }, ms);
+      waiter = (data) => {
+        clearTimeout(t); waiter = null;
+        if (data.type === "error") { kill(); reject(new Error(String(data.message || "Python не запустился").slice(0, 500))); }
+        else resolve(data);
+      };
+      frame.contentWindow.postMessage(msg, "*");
+    });
+  }
+  return {
+    get loaded() { return loaded; },
+    /** Прогон кода и тестов. onLoading вызывается, если Python ещё не загружен (первый запуск качает около 20 МБ). */
+    async run(code, tests, packages, onLoading) {
+      if (!frame) spawn();
+      await Promise.race([booted.promise, new Promise((_, rej) => setTimeout(() => rej(new Error("Песочница Python не запустилась")), 10_000))]);
+      if (!loaded) {
+        if (onLoading) onLoading();
+        await ask({ type: "load", packages }, PY_LOAD_MS, "Python не загрузился за две минуты. Проверьте интернет и запустите ещё раз");
+        loaded = true;
+      }
+      const r = await ask({ type: "run", code, tests: tests.map((t) => ({ name: t.name, code: t.code, hint: t.hint })), packages }, PY_RUN_MS + 2000,
+        `Код работал дольше ${PY_RUN_MS / 1000} секунд и был остановлен. Проверьте, нет ли бесконечного цикла`);
+      const res = r.result && typeof r.result === "object" ? r.result : {};
+      return {
+        error: res.error ? String(res.error).slice(0, 500) : null,
+        tests: Array.isArray(res.tests) ? res.tests.slice(0, 50).map((t) => ({ name: String(t && t.name), ok: !!(t && t.ok === true), ...(t && t.msg ? { msg: String(t.msg).slice(0, 500) } : {}) })) : [],
+        stdout: typeof res.stdout === "string" ? res.stdout.slice(-4000) : "",
+      };
+    },
+    dispose() { kill(); window.removeEventListener("message", onMessage); },
+  };
+}
+
 export function activate(ctx) {
   let rerender = null;
 
@@ -45,6 +250,9 @@ export function activate(ctx) {
       const state = { status: null, week: null, topic: null, exercise: null, error: null, note: null, busy: false, showGoal: false, hints: 0 };
       // Черновики ответов: страница перерисовывается целиком, поэтому введённое хранится здесь, а не в полях.
       const drafts = new Map();
+      // Песочница Python создаётся при первом запуске кода; кадр живёт вне root, перерисовка его не трогает.
+      let py = null;
+      const sandbox = () => (py ??= pySandbox(state.status.site, container));
       let timer = null;
 
       const call = async (op, input) => {
@@ -320,6 +528,58 @@ export function activate(ctx) {
         return box;
       }
 
+      function codePart(exId, p, st, reveal) {
+        const lastCode = st.last && st.last.answer && typeof st.last.answer.code === "string" ? st.last.answer.code : null;
+        const d = draft(exId, p.id, () => ({ code: lastCode ?? p.starter, out: null, err: null }));
+        const saved = st.last && st.last.result && Array.isArray(st.last.result.tests) ? st.last.result : null;
+        const shown = d.out || saved;
+        const box = el("div", {}, el("p", { class: "mlc-muted mlc-small", text: `Тесты (${p.tests.length}):` }));
+        const list = el("ul", { class: "mlc-list" });
+        for (const t of p.tests) {
+          const r = shown ? shown.tests.find((x) => x.name === t.name) : null;
+          list.append(el("li", {}, r ? mark(r.ok) : el("span", { text: "• " }), ` ${t.name}`, r && !r.ok && r.msg ? el("div", { class: "mlc-muted mlc-small mlc-text", text: r.msg }) : null));
+        }
+        box.append(list);
+        if (shown && shown.error) box.append(el("p", { class: "mlc-small mlc-bad mlc-text", text: `Ошибка в коде: ${shown.error}` }));
+        const area = el("textarea", { class: "mlc-area mlc-mono", spellcheck: "false", autocapitalize: "off", autocorrect: "off", "aria-label": "Ваш код", rows: Math.min(24, Math.max(8, d.code.split("\n").length + 1)), disabled: st.passed || state.busy });
+        area.value = d.code;
+        area.addEventListener("input", () => { d.code = area.value; });
+        // Tab вставляет 4 пробела: в Python отступы значимы, а фокус уходить из редактора не должен.
+        area.addEventListener("keydown", (e) => {
+          if (e.key !== "Tab" || e.shiftKey) return;
+          e.preventDefault();
+          const a = area.selectionStart, b = area.selectionEnd;
+          area.value = area.value.slice(0, a) + "    " + area.value.slice(b);
+          area.selectionStart = area.selectionEnd = a + 4;
+          d.code = area.value;
+        });
+        box.append(el("label", { class: "mlc-field" }, el("span", { class: "mlc-muted mlc-small", text: "Ваш код" }), area));
+        if (d.out && d.out.stdout) box.append(el("pre", { class: "mlc-goal mlc-mono", text: d.out.stdout }));
+        if (d.err) box.append(el("p", { class: "mlc-small mlc-bad", text: d.err }));
+        if (!st.passed) box.append(el("div", { class: "mlc-row" },
+          button("Запустить тесты", async () => {
+            d.err = null;
+            if (!d.code.trim()) { state.error = "Напишите код решения."; return; }
+            state.note = "Запускаем тесты…"; render();
+            try {
+              const r = await sandbox().run(d.code, p.tests, p.packages || [], () => { state.note = "Загружаем Python: первый запуск скачивает около 20 МБ, дальше он берётся из кэша…"; render(); });
+              d.out = r;
+              state.note = null;
+              // Попыткой считается прогон, где тесты дошли до проверки: стартовый код и ошибку синтаксиса не записываем,
+              // иначе обычная отладка быстро открывала бы эталон. Так же, как на сайте.
+              if (!r.error && d.code !== p.starter) await send(exId, p.id, { code: d.code, run: { error: r.error, tests: r.tests } });
+              else state.note = r.error ? "В коде ошибка, попытка не засчитана." : "Это начальный код: допишите решение.";
+            } catch (e) {
+              state.note = null;
+              d.err = e && e.message ? e.message : String(e);
+            }
+          }, "mlc-primary"),
+          d.code !== p.starter ? button("Вернуть начальный код", async () => { d.code = p.starter; d.out = null; }, "mlc-ghost mlc-small-btn") : null));
+        if (!st.passed) box.append(el("p", { class: "mlc-muted mlc-small", text: "Код выполняется в песочнице на вашем компьютере, без доступа к приложению и файлам. На сайт уходят только код и итог тестов." }));
+        if (reveal && reveal.solution) box.append(el("details", { open: !st.passed }, el("summary", { class: "mlc-small", text: "Эталонное решение" }), el("pre", { class: "mlc-goal mlc-mono", text: reveal.solution })));
+        return box;
+      }
+
       /** «Разобрать с репетитором»: условие и ответ ученика, без правильных ответов. */
       function tutorText(v) {
         const lines = [`Разбери со мной задание клуба «Учим ML». Не давай готовый ответ, задавай наводящие вопросы.`, "", `Задание: ${v.ex.title}`, v.ex.statement];
@@ -333,6 +593,7 @@ export function activate(ctx) {
           });
           if (p.kind === "answer") for (const f of p.fields) lines.push(`${f.label}: ${(d && d[f.id]) || ""}`);
           if (p.kind === "ai") lines.push("Мой ответ:", (d && d.text) || "");
+          if (p.kind === "code") lines.push("Мой код:", "```python", (d && d.code) || (st.last && st.last.answer && st.last.answer.code) || p.starter, "```");
           if (st.passed) lines.push("(эта часть уже сдана)");
         });
         return lines.join("\n");
@@ -361,6 +622,7 @@ export function activate(ctx) {
           else if (p.kind === "quiz") part.append(quizPart(ex.id, p, st, v.reveal[p.id]));
           else if (p.kind === "answer") part.append(answerPart(ex.id, p, st, v.reveal[p.id]));
           else if (p.kind === "ai") part.append(aiPart(ex.id, p, st));
+          else if (p.kind === "code") part.append(codePart(ex.id, p, st, v.reveal[p.id]));
           else part.append(el("p", {}, "Эта часть решается на сайте: ", extLink(`${s.site}/exercises/${encodeURIComponent(ex.id)}`, "открыть задание"), "."));
           box.append(part);
         });
@@ -414,7 +676,7 @@ export function activate(ctx) {
 
       render();
       refresh();
-      return () => { clearTimeout(timer); container.replaceChildren(); };
+      return () => { clearTimeout(timer); if (py) py.dispose(); container.replaceChildren(); };
     },
   });
 
