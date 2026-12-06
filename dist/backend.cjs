@@ -16,6 +16,10 @@ const path = require("node:path");
 const DEFAULT_SITE = "https://ml.llm-validator.com";
 const TOKEN_FILE = ".env.mlclub";
 const REQUEST_TIMEOUT_MS = 20_000;
+/** Сдача части: проверка нейросетью на сайте до 25 с, nginx ждёт 60 с. */
+const SUBMIT_TIMEOUT_MS = 55_000;
+const PART_RE = /^[\w-]{1,20}$/;
+const MAX_ANSWER = 25_000;
 const MAX_TOOL_TEXT = 24_000;
 const ID_RE = /^[\w-]{1,60}$/;
 
@@ -135,7 +139,7 @@ function createClub(ctx, deps = {}) {
     try { ctx.events.emit("status", {}); } catch { /* окно могло закрыться */ }
   };
 
-  async function request(method, p, body, auth) {
+  async function request(method, p, body, auth, timeoutMs = REQUEST_TIMEOUT_MS) {
     const headers = { accept: "application/json", "x-mlclub-plugin": version };
     let rec = null;
     if (auth) {
@@ -144,7 +148,7 @@ function createClub(ctx, deps = {}) {
       headers.authorization = `Bearer ${rec.token}`;
     }
     if (body !== undefined) headers["content-type"] = "application/json";
-    const signals = [AbortSignal.timeout(REQUEST_TIMEOUT_MS)];
+    const signals = [AbortSignal.timeout(timeoutMs)];
     if (ctx.signal) signals.push(ctx.signal);
     let res;
     try {
@@ -299,6 +303,30 @@ function createClub(ctx, deps = {}) {
     return status();
   }
 
+  // Ключ идемпотентности сдачи: тот же ответ после обрыва связи уходит с тем же ключом, и сайт отдаёт итог первой
+  // отправки, а не считает новую попытку. Ключ живёт до ответа сайта (успех или понятная ошибка).
+  const sendKeys = new Map();
+  async function once(slot, send) {
+    let key = sendKeys.get(slot);
+    if (!key) {
+      key = crypto.randomBytes(16).toString("base64url");
+      sendKeys.set(slot, key);
+      if (sendKeys.size > 50) sendKeys.delete(sendKeys.keys().next().value);
+    }
+    try {
+      const r = await send(key);
+      sendKeys.delete(slot);
+      return r;
+    } catch (e) {
+      if (!(e instanceof ClubError) || (e.code !== "network" && e.code !== "server")) sendKeys.delete(slot);
+      throw e;
+    }
+  }
+  const exPath = (id, part) => {
+    if (!ID_RE.test(String(id)) || (part !== undefined && !PART_RE.test(String(part)))) throw new ClubError("bad_request");
+    return `/exercises/${encodeURIComponent(id)}${part === undefined ? "" : `/parts/${encodeURIComponent(part)}`}`;
+  };
+
   const api = {
     me: () => request("GET", "/me", undefined, true),
     week: () => request("GET", "/week", undefined, true),
@@ -326,6 +354,18 @@ function createClub(ctx, deps = {}) {
     topicStatus: (id, status) => {
       if (!ID_RE.test(String(id))) return Promise.reject(new ClubError("bad_request"));
       return request("POST", `/topics/${encodeURIComponent(id)}/status`, { status: status === null ? null : String(status) }, true);
+    },
+    exercise: async (id) => request("GET", exPath(id), undefined, true),
+    submit: async (id, part, answer) => {
+      const p = exPath(id, part);
+      const json = JSON.stringify(answer === undefined ? null : answer);
+      if (json.length > MAX_ANSWER) throw new ClubError("site", "Ответ слишком длинный.");
+      const slot = `${id}/${part}/${crypto.createHash("sha256").update(json).digest("hex")}`;
+      return once(slot, (key) => request("POST", p, { answer, key }, true, SUBMIT_TIMEOUT_MS));
+    },
+    recheck: async (id, part) => {
+      const p = `${exPath(id, part)}/recheck`;
+      return once(`${id}/${part}/recheck`, (key) => request("POST", p, { key }, true, SUBMIT_TIMEOUT_MS));
     },
     guide: (slug) => {
       if (!/^[a-z0-9-]{1,80}$/.test(String(slug))) return Promise.reject(new ClubError("bad_request"));
@@ -356,6 +396,10 @@ function createClub(ctx, deps = {}) {
     materialStatus: safe((i) => api.materialStatus(i.id, i.status)),
     study: safe((i) => api.study(i.materialId, i.minutes)),
     topicStatus: safe((i) => api.topicStatus(i.id, i.status ?? null)),
+    exercise: safe((i) => api.exercise(i.id)),
+    // Сдача задания: только кнопкой ученика на странице «Клуб». Агенту инструмента сдачи нет.
+    submit: safe((i) => api.submit(i.id, i.part, i.answer)),
+    recheck: safe((i) => api.recheck(i.id, i.part)),
   };
 
   function dispose() {

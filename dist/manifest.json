@@ -2,7 +2,7 @@
   "apiVersion": 1,
   "id": "ml-club",
   "name": "Клуб Учим ML",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "minAppVersion": "0.8.0",
   "description": "Темы недели, материалы и задания клуба «Учим ML» (ml.llm-validator.com) прямо в LearnHarness. Привязка к аккаунту клуба по коду; агент получает только данные каталога клуба, запись на сайт только кнопкой ученика.",
   "author": "ML Club",

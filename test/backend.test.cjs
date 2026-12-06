@@ -195,7 +195,7 @@ test("файл токена от другого сайта не использу
 test("activate: регистрирует операции и снимает их при выключении", async () => {
   const ctx = fakeCtx();
   const off = backend.activate(ctx);
-  assert.deepEqual(Object.keys(ctx.handlers).sort(), ["cancel", "connect", "disconnect", "guide", "materialOpen", "materialStatus", "progress", "status", "study", "topic", "topicStatus", "week"]);
+  assert.deepEqual(Object.keys(ctx.handlers).sort(), ["cancel", "connect", "disconnect", "exercise", "guide", "materialOpen", "materialStatus", "progress", "recheck", "status", "study", "submit", "topic", "topicStatus", "week"]);
   off();
   assert.deepEqual(Object.keys(ctx.handlers), []);
 });
@@ -225,4 +225,32 @@ test("записи на сайт: правильные маршруты и те�
   await assert.rejects(() => club.handlers.study({ materialId: "../x", minutes: 30 }), { message: MESSAGES.bad_request });
   const names = ctx.tools.create({ chatId: "c", agent: "teacher" }).map((x) => x.name);
   assert.ok(names.every((n) => ["club_week", "club_topic", "club_progress", "club_guide"].includes(n)), "у агента только чтение");
+});
+
+test("сдача задания: ключ сохраняется при обрыве связи и сбрасывается после ответа; агенту сдачи нет", async () => {
+  const keys = [];
+  let fail = 1;
+  const { club, ctx } = await connected({
+    "GET /exercises/ex-1": () => [200, { ex: { id: "ex-1" } }],
+    "POST /exercises/ex-1/parts/q": (init) => {
+      const b = JSON.parse(init.body);
+      keys.push(b.key);
+      assert.deepEqual(b.answer, [[1]]);
+      if (fail-- > 0) return [500, { error: "server_error" }];
+      return [200, { passed: false, result: { kind: "quiz" } }];
+    },
+    "POST /exercises/ex-1/parts/w/recheck": () => [400, { error: "Нет ответа, который ждёт проверки" }],
+  });
+  assert.deepEqual(await club.handlers.exercise({ id: "ex-1" }), { ex: { id: "ex-1" } });
+  await assert.rejects(club.handlers.submit({ id: "ex-1", part: "q", answer: [[1]] }), new RegExp(MESSAGES.server));
+  assert.equal((await club.handlers.submit({ id: "ex-1", part: "q", answer: [[1]] })).passed, false);
+  assert.equal(keys[0], keys[1], "повтор после сбоя с тем же ключом");
+  await club.handlers.submit({ id: "ex-1", part: "q", answer: [[1]] });
+  assert.notEqual(keys[2], keys[1], "после ответа сайта новая отправка с новым ключом");
+  assert.match(keys[0], /^[A-Za-z0-9_-]{16,64}$/);
+  await assert.rejects(club.handlers.recheck({ id: "ex-1", part: "w" }), /Нет ответа, который ждёт проверки/);
+  await assert.rejects(club.handlers.submit({ id: "../me", part: "q", answer: 1 }), new RegExp(MESSAGES.bad_request));
+  await assert.rejects(club.handlers.submit({ id: "ex-1", part: "q", answer: "x".repeat(30000) }), /слишком длинный/);
+  const names = ctx.tools.create({ chatId: "c", agent: "teacher" }).map((x) => x.name);
+  assert.ok(!names.some((n) => /submit|recheck|exercise/.test(n)), "у агента нет инструментов сдачи");
 });

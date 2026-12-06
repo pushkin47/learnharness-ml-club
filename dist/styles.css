@@ -24,3 +24,16 @@
 .mlc-small-btn { padding: .2rem .6rem; font-size: .85em; }
 .mlc-select { border: 1px solid var(--border); border-radius: .5rem; background: var(--background); color: var(--foreground); padding: .4rem .5rem; font: inherit; max-width: 100%; }
 .mlc-study { border-top: 1px solid var(--border); margin-top: .75rem; padding-top: .25rem; }
+.mlc-part { border-top: 1px solid var(--border); margin-top: .75rem; padding-top: .5rem; }
+.mlc-eyebrow { font-size: .8em; opacity: .7; text-transform: uppercase; letter-spacing: .04em; }
+.mlc-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.mlc-q { border: 1px solid var(--border); border-radius: .5rem; padding: .5rem .75rem; margin: .5rem 0; }
+.mlc-q legend { padding: 0 .25rem; }
+.mlc-opt { display: flex; gap: .5rem; align-items: flex-start; margin: .3rem 0; cursor: pointer; }
+.mlc-opt[data-right] { font-weight: 600; }
+.mlc-ok { color: #2f9e44; }
+.mlc-bad { color: #d14343; }
+.mlc-field { display: flex; flex-direction: column; gap: .25rem; margin: .5rem 0; }
+.mlc-input, .mlc-area { border: 1px solid var(--border); border-radius: .5rem; background: var(--background); color: var(--foreground); padding: .45rem .6rem; font: inherit; max-width: 100%; }
+.mlc-area { width: 100%; min-height: 10rem; resize: vertical; box-sizing: border-box; }
+.mlc-chip { font-size: .8em; border: 1px solid var(--border); border-radius: 1rem; padding: 0 .5rem; margin-left: .5rem; }

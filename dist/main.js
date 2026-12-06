@@ -42,7 +42,9 @@ export function activate(ctx) {
     mount(container, signal) {
       const root = el("div", { class: "mlc" });
       container.append(root);
-      const state = { status: null, week: null, topic: null, error: null, note: null, busy: false, showGoal: false };
+      const state = { status: null, week: null, topic: null, exercise: null, error: null, note: null, busy: false, showGoal: false, hints: 0 };
+      // Черновики ответов: страница перерисовывается целиком, поэтому введённое хранится здесь, а не в полях.
+      const drafts = new Map();
       let timer = null;
 
       const call = async (op, input) => {
@@ -198,9 +200,9 @@ export function activate(ctx) {
           box.append(el("h3", { text: "Задания" }));
           const ex = el("ul", { class: "mlc-list" });
           for (const e of t.exercises) {
-            ex.append(el("li", {}, el("span", { text: `${e.exit ? "Итоговое: " : ""}${e.title}` }),
-              el("span", { class: "mlc-muted", text: ` · ${EX_STATUS[e.status] || e.status} · ${e.minutes} мин ` }),
-              extLink(`${s.site}/exercises/${encodeURIComponent(e.id)}`, "Решить на сайте")));
+            ex.append(el("li", {},
+              el("button", { class: "mlc-link", type: "button", onclick: () => act(async () => { const v = await call("exercise", { id: e.id }); if (v) { state.exercise = v; state.hints = 0; } }) }, `${e.exit ? "Итоговое: " : ""}${e.title}`),
+              el("span", { class: "mlc-muted", text: ` · ${EX_STATUS[e.status] || e.status} · ${e.minutes} мин` })));
           }
           box.append(ex);
         }
@@ -208,7 +210,175 @@ export function activate(ctx) {
         box.append(el("div", { class: "mlc-row" }, t.status === "done"
           ? button("Снять отметку «изучена»", () => write("topicStatus", { id: t.id, status: null }, "Отметка снята.", t.id), "mlc-ghost")
           : button("Тема изучена", () => write("topicStatus", { id: t.id, status: "done" }, "Тема отмечена изученной.", t.id), "mlc-primary")));
-        box.append(el("p", { class: "mlc-muted mlc-small" }, "Сдача заданий прямо отсюда появится в следующих версиях плагина. Пока задания решаются на ", extLink(`${s.site}/roadmap`, "сайте клуба"), "."));
+        return box;
+      }
+
+      /* ---------- задание ---------- */
+
+      const KIND = { quiz: "Вопросы", answer: "Ответ числом", ai: "Ответ текстом, проверяет нейросеть", code: "Код на Python, проверяют тесты" };
+      const mark = (ok) => el("span", { class: ok ? "mlc-ok" : "mlc-bad", text: ok ? " ✓" : " ✗" });
+
+      function chip(st) {
+        if (st.passed) return el("span", { class: "mlc-chip mlc-ok", text: st.afterReveal ? "сдано после разбора" : "сдано" });
+        if (st.pending) return el("span", { class: "mlc-chip", text: "не проверено" });
+        if (st.fails) return el("span", { class: "mlc-chip mlc-bad", text: `не сдано, попыток ${st.fails}` });
+        return null;
+      }
+
+      /** Сдать часть кнопкой ученика и показать свежее состояние задания с сайта. */
+      async function send(exId, partId, answer, recheck) {
+        const r = await call(recheck ? "recheck" : "submit", recheck ? { id: exId, part: partId } : { id: exId, part: partId, answer });
+        const fresh = await call("exercise", { id: exId });
+        if (fresh) state.exercise = fresh;
+        state.week = null;
+        if (!r) return;
+        state.note = r.passed ? "Часть сдана." : r.passed === false ? "Пока не сдано: посмотрите отметки и попробуйте ещё раз." : "Проверка нейросетью сейчас недоступна. Ответ сохранён: нажмите «Проверить ещё раз» через несколько минут.";
+      }
+
+      function draft(exId, partId, init) {
+        const k = `${exId}/${partId}`;
+        if (!drafts.has(k)) drafts.set(k, init());
+        return drafts.get(k);
+      }
+
+      function quizPart(exId, p, st, reveal) {
+        const last = Array.isArray(st.last && st.last.answer) ? st.last.answer : [];
+        const sel = draft(exId, p.id, () => p.questions.map((_, i) => (Array.isArray(last[i]) ? [...last[i]] : [])));
+        const res = st.last && st.last.result && Array.isArray(st.last.result.questions) ? st.last.result : null;
+        const locked = st.passed || state.busy;
+        const box = el("div", {});
+        p.questions.forEach((q, qi) => {
+          const ok = res ? res.questions[qi] && res.questions[qi].ok : null;
+          const fs = el("fieldset", { class: "mlc-q" }, el("legend", {}, `${qi + 1}. ${q.text}`, q.multi ? el("span", { class: "mlc-muted mlc-small", text: " (несколько вариантов)" }) : null, res ? mark(ok) : null));
+          q.options.forEach((o, oi) => {
+            const input = el("input", { type: q.multi ? "checkbox" : "radio", name: `${exId}-${p.id}-${qi}`, disabled: locked });
+            input.checked = sel[qi].includes(oi);
+            input.addEventListener("change", () => {
+              sel[qi] = q.multi ? (input.checked ? [...sel[qi], oi] : sel[qi].filter((v) => v !== oi)) : [oi];
+            });
+            fs.append(el("label", { class: "mlc-opt", "data-right": reveal && reveal.correct[qi] && reveal.correct[qi].includes(oi) ? "1" : null }, input, el("span", { text: o })));
+          });
+          if (reveal && reveal.why[qi]) fs.append(el("p", { class: "mlc-muted mlc-small", text: reveal.why[qi] }));
+          box.append(fs);
+        });
+        if (res && !st.passed) box.append(el("p", { class: "mlc-small", text: `Верно ${res.questions.filter((q) => q.ok).length} из ${res.questions.length}. ${reveal ? "Правильные варианты выделены." : "Неверные ответы отмечены крестиком, попробуйте ещё раз."}` }));
+        if (!st.passed) box.append(el("div", { class: "mlc-row" }, button("Проверить", async () => {
+          if (sel.some((x) => !x.length)) { state.error = "Ответьте на все вопросы."; return; }
+          await send(exId, p.id, sel.map((x) => [...x].sort((a, b) => a - b)));
+        }, "mlc-primary")));
+        return box;
+      }
+
+      function answerPart(exId, p, st, reveal) {
+        const last = st.last && st.last.answer && typeof st.last.answer === "object" ? st.last.answer : {};
+        const val = draft(exId, p.id, () => Object.fromEntries(p.fields.map((f) => [f.id, typeof last[f.id] === "string" ? last[f.id] : ""])));
+        const res = st.last && st.last.result && Array.isArray(st.last.result.fields) ? st.last.result : null;
+        const box = el("div", {});
+        for (const f of p.fields) {
+          const r = res ? res.fields.find((x) => x.id === f.id) : null;
+          const input = el("input", { class: "mlc-input", inputmode: f.type === "number" ? "decimal" : "text", autocomplete: "off", maxlength: 60, "aria-label": f.label, disabled: st.passed || state.busy });
+          input.value = val[f.id];
+          input.addEventListener("input", () => { val[f.id] = input.value; });
+          box.append(el("label", { class: "mlc-field" }, el("span", {}, f.label, r ? mark(r.ok) : null), input,
+            r && !r.ok && r.hint ? el("span", { class: "mlc-small", text: r.hint }) : null,
+            reveal && !st.passed ? el("span", { class: "mlc-muted mlc-small", text: `Верный ответ: ${reveal.values[f.id]}` }) : null));
+        }
+        if (!st.passed) box.append(el("div", { class: "mlc-row" }, button("Проверить", async () => {
+          if (p.fields.some((f) => !String(val[f.id] || "").trim())) { state.error = "Заполните все поля."; return; }
+          await send(exId, p.id, { ...val });
+        }, "mlc-primary")));
+        return box;
+      }
+
+      function aiPart(exId, p, st) {
+        const d = draft(exId, p.id, () => ({ text: typeof (st.last && st.last.answer) === "string" ? st.last.answer : "" }));
+        const res = st.last && st.last.result;
+        const graded = res && Array.isArray(res.criteria) ? res : null;
+        const crit = new Map(graded ? graded.criteria.map((c) => [c.id, c]) : []);
+        const box = el("div", {}, el("p", { class: "mlc-muted mlc-small", text: graded ? "Результат проверки:" : "Что проверит нейросеть:" }));
+        const list = el("ul", { class: "mlc-list" });
+        for (const c of p.criteria) {
+          const r = crit.get(c.id);
+          list.append(el("li", {}, r ? mark(r.met) : el("span", { text: "• " }), ` ${c.text}`, r && r.advice ? el("div", { class: "mlc-muted mlc-small", text: r.advice }) : null));
+        }
+        box.append(list);
+        if (graded && graded.summary) box.append(el("p", { class: "mlc-small mlc-text", text: graded.summary }));
+        const counter = el("span", { class: "mlc-muted mlc-small", text: `Ваш ответ · ${d.text.length} из ${p.maxChars} знаков` });
+        const area = el("textarea", { class: "mlc-area", maxlength: p.maxChars, "aria-label": "Ваш ответ", disabled: st.passed || state.busy });
+        area.value = d.text;
+        area.addEventListener("input", () => { d.text = area.value; counter.textContent = `Ваш ответ · ${d.text.length} из ${p.maxChars} знаков`; });
+        box.append(el("label", { class: "mlc-field" }, counter, area));
+        if (st.pending) box.append(el("p", { class: "mlc-small", text: "Этот ответ ещё не проверен: нейросеть не ответила вовремя." }));
+        box.append(el("p", { class: "mlc-muted mlc-small", text: "Ответ проверяет нейросеть OpenAI: не пишите личные данные." }));
+        if (!st.passed) box.append(el("div", { class: "mlc-row" },
+          button("Отправить на проверку", async () => {
+            if (d.text.trim().length < 20) { state.error = "Ответ слишком короткий."; return; }
+            state.note = "Проверяем, до 25 секунд…"; render();
+            await send(exId, p.id, d.text);
+          }, "mlc-primary"),
+          st.pending ? button("Проверить ещё раз", async () => { state.note = "Проверяем, до 25 секунд…"; render(); await send(exId, p.id, null, true); }) : null));
+        return box;
+      }
+
+      /** «Разобрать с репетитором»: условие и ответ ученика, без правильных ответов. */
+      function tutorText(v) {
+        const lines = [`Разбери со мной задание клуба «Учим ML». Не давай готовый ответ, задавай наводящие вопросы.`, "", `Задание: ${v.ex.title}`, v.ex.statement];
+        v.ex.parts.forEach((p, i) => {
+          const st = v.state.parts[p.id] || {};
+          const d = drafts.get(`${v.ex.id}/${p.id}`);
+          lines.push("", `Часть ${i + 1}. ${p.prompt || KIND[p.kind] || ""}`);
+          if (p.kind === "quiz") p.questions.forEach((q, qi) => {
+            const sel = d ? d[qi] : (Array.isArray(st.last && st.last.answer) ? st.last.answer[qi] : []);
+            lines.push(`${qi + 1}. ${q.text}`, ...q.options.map((o, oi) => `   ${(sel || []).includes(oi) ? "[x]" : "[ ]"} ${o}`));
+          });
+          if (p.kind === "answer") for (const f of p.fields) lines.push(`${f.label}: ${(d && d[f.id]) || ""}`);
+          if (p.kind === "ai") lines.push("Мой ответ:", (d && d.text) || "");
+          if (st.passed) lines.push("(эта часть уже сдана)");
+        });
+        return lines.join("\n");
+      }
+
+      function viewExercise(s, v) {
+        const ex = v.ex;
+        const box = el("section", { class: "mlc-card" },
+          button("← К теме", async () => {
+            state.exercise = null;
+            const t = await call("topic", { id: ex.topic });
+            if (t) state.topic = t;
+          }, "mlc-ghost"),
+          el("div", { class: "mlc-muted", text: ex.topicTitle || ex.guideTitle }),
+          el("h2", {}, `${ex.exit ? "Итоговое: " : ""}${ex.title}`));
+        if (ex.why) box.append(el("p", { class: "mlc-muted mlc-text", text: ex.why }));
+        if (ex.statement) box.append(el("p", { class: "mlc-text", text: ex.statement }));
+        if (ex.example) box.append(el("p", { class: "mlc-muted mlc-small mlc-text", text: ex.example }));
+        if (ex.submit) box.append(el("p", { class: "mlc-small" }, el("b", { text: "Что сдать: " }), ex.submit));
+        ex.parts.forEach((p, i) => {
+          const st = v.state.parts[p.id];
+          const part = el("div", { class: "mlc-part" },
+            el("div", {}, el("span", { class: "mlc-eyebrow", text: `${ex.parts.length > 1 ? `Часть ${i + 1} из ${ex.parts.length} · ` : ""}${KIND[p.kind] || ""}` }), st ? chip(st) : null));
+          if (p.prompt) part.append(el("p", { class: "mlc-text", text: p.prompt }));
+          if (!st) part.append(el("p", {}, extLink(`${s.site}/exercises/${encodeURIComponent(ex.id)}`, "Открыть на сайте")));
+          else if (p.kind === "quiz") part.append(quizPart(ex.id, p, st, v.reveal[p.id]));
+          else if (p.kind === "answer") part.append(answerPart(ex.id, p, st, v.reveal[p.id]));
+          else if (p.kind === "ai") part.append(aiPart(ex.id, p, st));
+          else part.append(el("p", {}, "Эта часть решается на сайте: ", extLink(`${s.site}/exercises/${encodeURIComponent(ex.id)}`, "открыть задание"), "."));
+          box.append(part);
+        });
+        if (ex.hints && ex.hints.length && !v.state.passed) {
+          const h = el("div", { class: "mlc-part" }, el("b", { text: "Подсказки" }));
+          ex.hints.slice(0, state.hints).forEach((x, i) => h.append(el("p", { class: "mlc-small mlc-text", text: `${i + 1}. ${x}` })));
+          if (state.hints < ex.hints.length) h.append(el("div", { class: "mlc-row" }, el("button", { class: "mlc-btn mlc-small-btn", type: "button", onclick: () => { state.hints++; render(); } }, `${state.hints ? "Ещё подсказка" : "Показать подсказку"} (${state.hints + 1} из ${ex.hints.length})`)));
+          box.append(h);
+        }
+        if (v.review) box.append(el("div", { class: "mlc-part" }, el("b", { text: "Разбор" }), el("p", { class: "mlc-text", text: v.review })));
+        if (v.state.passed) box.append(el("p", { class: "mlc-ok", text: "Задание сдано." }));
+        box.append(el("div", { class: "mlc-row" },
+          button("Разобрать с репетитором", async () => {
+            const ok = await copy(tutorText(v));
+            state.note = ok ? "Условие и ваш ответ скопированы. Вставьте их в урок, агент разберёт без готового ответа." : "Не удалось скопировать.";
+            if (ok) ctx.app.openHome();
+          }, "mlc-ghost"),
+          extLink(`${s.site}/exercises/${encodeURIComponent(ex.id)}`, "Открыть на сайте", "mlc-btn mlc-ghost")));
         return box;
       }
 
@@ -237,7 +407,7 @@ export function activate(ctx) {
           parts.push(viewConnect(s));
         } else {
           parts.push(viewHeader(s));
-          parts.push(state.topic ? viewTopic(s, state.topic) : viewWeek(s, state.week));
+          parts.push(state.exercise ? viewExercise(s, state.exercise) : state.topic ? viewTopic(s, state.topic) : viewWeek(s, state.week));
         }
         root.replaceChildren(...parts);
       }
