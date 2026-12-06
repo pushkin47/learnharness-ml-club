@@ -21,3 +21,6 @@
 .mlc-tag { font-size: .75em; border: 1px solid var(--border); border-radius: 1rem; padding: 0 .5rem; margin-left: .4rem; }
 .mlc-error { color: #d14343; }
 .mlc-note { opacity: .85; }
+.mlc-small-btn { padding: .2rem .6rem; font-size: .85em; }
+.mlc-select { border: 1px solid var(--border); border-radius: .5rem; background: var(--background); color: var(--foreground); padding: .4rem .5rem; font: inherit; max-width: 100%; }
+.mlc-study { border-top: 1px solid var(--border); margin-top: .75rem; padding-top: .25rem; }

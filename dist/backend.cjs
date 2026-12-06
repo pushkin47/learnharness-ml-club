@@ -311,6 +311,22 @@ function createClub(ctx, deps = {}) {
       if (!ID_RE.test(String(id))) return Promise.reject(new ClubError("bad_request"));
       return request("GET", `/agent/topic/${encodeURIComponent(id)}`, undefined, true);
     },
+    materialOpen: (id) => {
+      if (!ID_RE.test(String(id))) return Promise.reject(new ClubError("bad_request"));
+      return request("POST", `/materials/${encodeURIComponent(id)}/open`, {}, true);
+    },
+    materialStatus: (id, status) => {
+      if (!ID_RE.test(String(id))) return Promise.reject(new ClubError("bad_request"));
+      return request("POST", `/materials/${encodeURIComponent(id)}/status`, { status: String(status) }, true);
+    },
+    study: (materialId, minutes) => {
+      if (!ID_RE.test(String(materialId))) return Promise.reject(new ClubError("bad_request"));
+      return request("POST", "/study", { materialId: String(materialId), minutes: Number(minutes) }, true);
+    },
+    topicStatus: (id, status) => {
+      if (!ID_RE.test(String(id))) return Promise.reject(new ClubError("bad_request"));
+      return request("POST", `/topics/${encodeURIComponent(id)}/status`, { status: status === null ? null : String(status) }, true);
+    },
     guide: (slug) => {
       if (!/^[a-z0-9-]{1,80}$/.test(String(slug))) return Promise.reject(new ClubError("bad_request"));
       return request("GET", `/guides/${encodeURIComponent(slug)}`, undefined, true);
@@ -335,6 +351,11 @@ function createClub(ctx, deps = {}) {
     progress: safe(() => api.progress()),
     topic: safe((i) => api.topic(i.id)),
     guide: safe((i) => api.guide(i.slug)),
+    // Записи на сайт: вызываются только кнопками страницы «Клуб», агенту не регистрируются.
+    materialOpen: safe((i) => api.materialOpen(i.id)),
+    materialStatus: safe((i) => api.materialStatus(i.id, i.status)),
+    study: safe((i) => api.study(i.materialId, i.minutes)),
+    topicStatus: safe((i) => api.topicStatus(i.id, i.status ?? null)),
   };
 
   function dispose() {

@@ -3,6 +3,7 @@
 
 const MAT_STATUS = { planned: "в планах", progress: "изучаю", done: "изучено", skip: "пропущу" };
 const TOPIC_STATUS = { progress: "изучаю", done: "изучена", skip: "пропущена" };
+const MINUTES = [15, 30, 45, 60, 90, 120, 180];
 const EX_STATUS = { new: "не начато", tried: "есть попытка", passed: "сдано", passed_reveal: "сдано с разбором" };
 
 function el(tag, props, ...children) {
@@ -141,6 +142,16 @@ export function activate(ctx) {
         }
       }
 
+      /** Запись на сайт кнопкой ученика, затем свежая тема с сайта. */
+      async function write(op, input, okNote, topicId) {
+        const r = await call(op, input);
+        if (!r) return;
+        state.note = okNote;
+        const fresh = await call("topic", { id: topicId });
+        if (fresh) state.topic = fresh;
+        state.week = null;
+      }
+
       function viewTopic(s, t) {
         const box = el("section", { class: "mlc-card" },
           button("← К неделе", async () => { state.topic = null; }, "mlc-ghost"),
@@ -149,6 +160,7 @@ export function activate(ctx) {
         if (t.description) box.append(el("p", { text: t.description }));
         if (t.exit) box.append(el("div", { class: "mlc-exit" }, el("b", { text: "Задача на выходе: " }), t.exit));
         if (t.needs && t.needs.length) box.append(el("p", { class: "mlc-muted", text: `Сначала стоит пройти: ${t.needs.join(", ")}.` }));
+        box.append(el("p", { class: "mlc-muted", text: `Статус темы: ${t.status ? TOPIC_STATUS[t.status] || t.status : "не отмечена"}` }));
         box.append(el("div", { class: "mlc-row" },
           button("Начать урок", async () => {
             const ok = await copy(t.lessonGoal);
@@ -166,11 +178,17 @@ export function activate(ctx) {
         const mats = el("ul", { class: "mlc-list" });
         for (const m of t.materials) {
           const href = safeUrl(m.url, s.site);
+          const link = href ? extLink(href, m.title) : el("span", { text: m.title });
+          // Переход по ссылке ставит «Изучаю», как на сайте; ссылка при этом открывается в браузере.
+          if (href && m.status !== "done") link.addEventListener("click", () => { void write("materialOpen", { id: m.id }, null, t.id).then(render); });
           mats.append(el("li", {},
-            href ? extLink(href, m.title) : el("span", { text: m.title }),
+            link,
             el("span", { class: "mlc-muted", text: ` · ${m.type} · ${m.minutes} мин${m.status ? ` · ${MAT_STATUS[m.status] || m.status}` : ""}${m.extra ? " · дополнительно" : ""}` }),
             m.member ? el("span", { class: "mlc-tag", text: "от участника" }) : null,
-            m.description ? el("div", { class: "mlc-muted mlc-small", text: m.description }) : null));
+            m.description ? el("div", { class: "mlc-muted mlc-small", text: m.description }) : null,
+            m.status === "done" ? null : el("div", { class: "mlc-row" },
+              button("Изучено", () => write("materialStatus", { id: m.id, status: "done" }, `«${m.title}»: изучено.`, t.id), "mlc-small-btn"),
+              m.status === "skip" ? null : button("Пропущу", () => write("materialStatus", { id: m.id, status: "skip" }, `«${m.title}»: пропущу.`, t.id), "mlc-ghost mlc-small-btn"))));
         }
         if (!t.materials.length) mats.append(el("li", { class: "mlc-muted", text: "Материалов пока нет." }));
         box.append(mats);
@@ -185,8 +203,25 @@ export function activate(ctx) {
           }
           box.append(ex);
         }
-        box.append(el("p", { class: "mlc-muted mlc-small" }, "Отметки материалов, журнал занятий и сдача заданий прямо отсюда появятся в следующих версиях плагина. Пока это делается на ", extLink(`${s.site}/roadmap`, "сайте клуба"), "."));
+        if (t.materials.length) box.append(viewStudy(t));
+        box.append(el("div", { class: "mlc-row" }, t.status === "done"
+          ? button("Снять отметку «изучена»", () => write("topicStatus", { id: t.id, status: null }, "Отметка снята.", t.id), "mlc-ghost")
+          : button("Тема изучена", () => write("topicStatus", { id: t.id, status: "done" }, "Тема отмечена изученной.", t.id), "mlc-primary")));
+        box.append(el("p", { class: "mlc-muted mlc-small" }, "Сдача заданий прямо отсюда появится в следующих версиях плагина. Пока задания решаются на ", extLink(`${s.site}/roadmap`, "сайте клуба"), "."));
         return box;
+      }
+
+      /** «Засчитать занятие»: журнал на сайте ведётся по материалам, поэтому выбираем материал и минуты. Без текста. */
+      function viewStudy(t) {
+        const matSel = el("select", { class: "mlc-select", "aria-label": "Материал" }, t.materials.map((m) => el("option", { value: m.id }, m.title.length > 70 ? `${m.title.slice(0, 69)}…` : m.title)));
+        const first = t.materials.find((m) => m.status === "progress") || t.materials[0];
+        matSel.value = first.id;
+        const minSel = el("select", { class: "mlc-select", "aria-label": "Минуты" }, MINUTES.map((n) => el("option", { value: String(n) }, `${n} мин`)));
+        minSel.value = "30";
+        return el("div", { class: "mlc-study" },
+          el("h3", { text: "Засчитать занятие" }),
+          el("div", { class: "mlc-row" }, matSel, minSel,
+            button("Записать", () => write("study", { materialId: matSel.value, minutes: Number(minSel.value) }, `Занятие записано: +${minSel.value} мин.`, t.id))));
       }
 
       function render() {

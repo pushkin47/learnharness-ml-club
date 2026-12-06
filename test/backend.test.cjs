@@ -195,7 +195,7 @@ test("файл токена от другого сайта не использу
 test("activate: регистрирует операции и снимает их при выключении", async () => {
   const ctx = fakeCtx();
   const off = backend.activate(ctx);
-  assert.deepEqual(Object.keys(ctx.handlers).sort(), ["cancel", "connect", "disconnect", "guide", "progress", "status", "topic", "week"]);
+  assert.deepEqual(Object.keys(ctx.handlers).sort(), ["cancel", "connect", "disconnect", "guide", "materialOpen", "materialStatus", "progress", "status", "study", "topic", "topicStatus", "week"]);
   off();
   assert.deepEqual(Object.keys(ctx.handlers), []);
 });
@@ -207,4 +207,22 @@ test("в дистрибутиве токен пишется только в .env
   assert.equal((src.match(/writeFileSync\(/g) || []).length, 1, "одна запись на диск");
   const main = fs.readFileSync(path.join(__dirname, "..", "dist", "main.js"), "utf8");
   assert.ok(!/innerHTML|insertAdjacentHTML|outerHTML/.test(main), "страница не вставляет HTML строкой");
+});
+
+test("записи на сайт: правильные маршруты и тела, агенту не доступны", async () => {
+  const seen = [];
+  const rec = (init) => { seen.push(JSON.parse(init.body)); return [200, { ok: true }]; };
+  const { ctx, club, site } = await connected({
+    "POST /materials/m1/open": rec, "POST /materials/m1/status": rec, "POST /study": rec, "POST /topics/t1/status": rec,
+  });
+  await club.handlers.materialOpen({ id: "m1" });
+  await club.handlers.materialStatus({ id: "m1", status: "done" });
+  await club.handlers.study({ materialId: "m1", minutes: 30 });
+  await club.handlers.topicStatus({ id: "t1", status: "done" });
+  await club.handlers.topicStatus({ id: "t1", status: null });
+  assert.deepEqual(seen, [{}, { status: "done" }, { materialId: "m1", minutes: 30 }, { status: "done" }, { status: null }]);
+  assert.ok(site.log.slice(-5).every((r) => r.init.method === "POST"));
+  await assert.rejects(() => club.handlers.study({ materialId: "../x", minutes: 30 }), { message: MESSAGES.bad_request });
+  const names = ctx.tools.create({ chatId: "c", agent: "teacher" }).map((x) => x.name);
+  assert.ok(names.every((n) => ["club_week", "club_topic", "club_progress", "club_guide"].includes(n)), "у агента только чтение");
 });
