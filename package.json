@@ -1,0 +1,12 @@
+{
+  "name": "learnharness-ml-club",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Плагин клуба «Учим ML» для LearnHarness",
+  "license": "AGPL-3.0-only",
+  "scripts": {
+    "test": "node --test test/*.test.cjs",
+    "check": "node --check dist/backend.cjs && node --input-type=module --check < dist/main.js",
+    "pack": "sh scripts/pack.sh"
+  }
+}

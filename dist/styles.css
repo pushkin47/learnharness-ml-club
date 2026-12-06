@@ -1,0 +1,23 @@
+/* Стили страницы «Клуб»: всё под .mlc, цвета из переменных темы LearnHarness. */
+.mlc { max-width: 760px; margin: 0 auto; padding: 1.25rem 1.5rem 3rem; color: var(--foreground); display: flex; flex-direction: column; gap: 1rem; }
+.mlc h2 { font-size: 1.25rem; margin: .25rem 0 .5rem; }
+.mlc h3 { font-size: 1rem; margin: 1rem 0 .4rem; }
+.mlc p { margin: .4rem 0; line-height: 1.5; }
+.mlc-card { border: 1px solid var(--border); border-radius: .75rem; padding: 1rem 1.25rem; background: var(--background); }
+.mlc-head { display: flex; justify-content: space-between; align-items: center; gap: 1rem; flex-wrap: wrap; }
+.mlc-row { display: flex; gap: .5rem; flex-wrap: wrap; align-items: center; margin: .5rem 0; }
+.mlc-muted { opacity: .7; }
+.mlc-small { font-size: .85em; }
+.mlc-btn { border: 1px solid var(--border); border-radius: .5rem; background: var(--background); color: var(--foreground); padding: .45rem .9rem; cursor: pointer; font: inherit; text-decoration: none; display: inline-block; }
+.mlc-btn:disabled { opacity: .5; cursor: default; }
+.mlc-primary { background: var(--foreground); color: var(--background); border-color: var(--foreground); }
+.mlc-ghost { background: transparent; }
+.mlc-link { background: none; border: 0; padding: 0; color: inherit; font: inherit; text-decoration: underline; cursor: pointer; text-align: left; }
+.mlc a { color: inherit; }
+.mlc-list { list-style: none; padding: 0; margin: .25rem 0; display: flex; flex-direction: column; gap: .5rem; }
+.mlc-code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 2rem; letter-spacing: .2em; font-weight: 700; margin: .5rem 0; user-select: all; }
+.mlc-exit { border-left: 3px solid var(--border); padding: .25rem .75rem; margin: .5rem 0; }
+.mlc-goal { white-space: pre-wrap; overflow-wrap: anywhere; border: 1px solid var(--border); border-radius: .5rem; padding: .75rem; font-size: .9em; user-select: text; }
+.mlc-tag { font-size: .75em; border: 1px solid var(--border); border-radius: 1rem; padding: 0 .5rem; margin-left: .4rem; }
+.mlc-error { color: #d14343; }
+.mlc-note { opacity: .85; }
