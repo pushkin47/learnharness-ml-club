@@ -253,7 +253,7 @@ export function activate(ctx) {
     mount(container, signal) {
       const root = el("div", { class: "mlc" });
       container.append(root);
-      const state = { status: null, week: null, topic: null, exercise: null, error: null, note: null, busy: false, showGoal: false, hints: 0 };
+      const state = { status: null, week: null, topic: null, exercise: null, error: null, note: null, busy: false, showGoal: false, hints: 0, lesson: null, studyMinutes: null };
       // Черновики ответов: страница перерисовывается целиком, поэтому введённое хранится здесь, а не в полях.
       const drafts = new Map();
       // Песочница Python создаётся при первом запуске кода; кадр живёт вне root, перерисовка его не трогает.
@@ -272,17 +272,51 @@ export function activate(ctx) {
         }
       };
 
+      // Аналитика без вмешательства в страницу: ошибки (старый сайт, нет связи) молча пропускаем.
+      const quiet = (op, input) => ctx.call(op, input).catch(() => null);
+
       async function refresh() {
         if (signal.aborted) return;
         state.status = await call("status");
         if (state.status && state.status.connected && !state.week) state.week = await call("week");
+        if (state.status && state.status.connected) state.lesson = await quiet("lessonCheck");
         render();
         clearTimeout(timer);
         // Пока ждём подтверждения на сайте, обновляем статус сами (уведомление тоже придёт, но окно могло его пропустить).
         if (state.status && state.status.pending && !signal.aborted) timer = setTimeout(refresh, 3000);
       }
       rerender = refresh;
-      signal.addEventListener("abort", () => { clearTimeout(timer); rerender = null; });
+
+      // Активное время на странице «Клуб», как на сайте: окно видно, в фокусе, и человек что-то делал
+      // в последние 2 минуты. Раз в минуту уходит на сайт; сайт сам режет, чтобы сайт и приложение не удваивали минуты.
+      let activeSec = 0;
+      let lastInput = Date.now();
+      const onInput = () => { lastInput = Date.now(); };
+      const INPUTS = ["pointerdown", "keydown", "wheel", "pointermove"];
+      for (const t of INPUTS) container.addEventListener(t, onInput, { passive: true, capture: true });
+      const tick = setInterval(() => {
+        if (document.visibilityState === "visible" && document.hasFocus() && Date.now() - lastInput < 120_000) activeSec += 5;
+      }, 5_000);
+      const flushActive = () => {
+        if (activeSec < 5 || !state.status || !state.status.connected) return;
+        const sec = activeSec;
+        activeSec = 0;
+        void quiet("activity", { activeSec: sec });
+      };
+      const beat = setInterval(flushActive, 60_000);
+      // Вернулись на страницу после урока: проверить, не пора ли предложить засчитать занятие.
+      const onVisible = () => {
+        if (document.visibilityState !== "visible" || !state.status || !state.status.connected) return;
+        void quiet("lessonCheck").then((l) => { state.lesson = l; render(); });
+      };
+      document.addEventListener("visibilitychange", onVisible);
+
+      signal.addEventListener("abort", () => {
+        clearTimeout(timer); rerender = null;
+        clearInterval(tick); clearInterval(beat); flushActive();
+        for (const t of INPUTS) container.removeEventListener(t, onInput, { capture: true });
+        document.removeEventListener("visibilitychange", onVisible);
+      });
 
       const act = async (fn) => {
         if (state.busy) return;
@@ -334,7 +368,7 @@ export function activate(ctx) {
         if (!w.topics.length) box.append(el("p", { text: "На эту неделю тем нет." }));
         const list = el("ul", { class: "mlc-list" });
         for (const t of w.topics) {
-          list.append(el("li", {}, el("button", { class: "mlc-link", type: "button", onclick: () => act(async () => { state.showGoal = false; state.topic = await call("topic", { id: t.id }); }) }, t.title),
+          list.append(el("li", {}, el("button", { class: "mlc-link", type: "button", onclick: () => act(async () => { state.showGoal = false; state.topic = await call("topic", { id: t.id }); if (state.topic) void quiet("activity", { event: "topic_open", topic: t.id }); }) }, t.title),
             el("span", { class: "mlc-muted", text: ` · ${t.brick}${t.status ? ` · ${TOPIC_STATUS[t.status] || t.status}` : ""} · ${t.minutes} мин` })));
         }
         box.append(list, button("Обновить", async () => { state.week = await call("week"); }, "mlc-ghost"));
@@ -381,6 +415,8 @@ export function activate(ctx) {
         box.append(el("div", { class: "mlc-row" },
           button("Начать урок", async () => {
             const ok = await copy(t.lessonGoal);
+            // Запомнить начало урока: по возвращении плагин предложит засчитать занятие с минутами урока.
+            await quiet("lessonStart", { id: t.id, title: t.title });
             state.note = ok ? "Цель урока скопирована. Вставьте её в поле нового урока и отправьте." : "Не удалось скопировать: выделите цель ниже и скопируйте вручную.";
             if (ok) ctx.app.openHome();
             else state.showGoal = true;
@@ -657,11 +693,36 @@ export function activate(ctx) {
         const first = t.materials.find((m) => m.status === "progress") || t.materials[0];
         matSel.value = first.id;
         const minSel = el("select", { class: "mlc-select", "aria-label": "Минуты" }, MINUTES.map((n) => el("option", { value: String(n) }, `${n} мин`)));
-        minSel.value = "30";
+        minSel.value = String(state.studyMinutes && state.studyMinutes.topic === t.id ? state.studyMinutes.value : 30);
         return el("div", { class: "mlc-study" },
           el("h3", { text: "Засчитать занятие" }),
           el("div", { class: "mlc-row" }, matSel, minSel,
-            button("Записать", () => write("study", { materialId: matSel.value, minutes: Number(minSel.value) }, `Занятие записано: +${minSel.value} мин.`, t.id))));
+            button("Записать", async () => { await write("study", { materialId: matSel.value, minutes: Number(minSel.value) }, `Занятие записано: +${minSel.value} мин.`, t.id); state.studyMinutes = null; })));
+      }
+
+      /** Ближайшее значение из списка минут журнала. */
+      const nearestMinutes = (m) => MINUTES.reduce((a, b) => (Math.abs(b - m) < Math.abs(a - m) ? b : a));
+
+      /** После урока с агентом: предложить засчитать занятие. Показываем, когда урок шёл хотя бы 5 минут
+       *  или с «Начать урок» прошло 15 минут, а урок в списке LearnHarness не нашёлся. */
+      function viewLesson(l) {
+        const elapsed = (Date.now() - Date.parse(l.startedAt)) / 60_000;
+        if (l.found ? l.minutes < 5 : elapsed < 15) return null;
+        const text = l.found
+          ? `Урок по теме «${l.title}» шёл около ${l.minutes} мин${l.busy ? " и ещё идёт" : ""}. Засчитать занятие?`
+          : `Вы начинали урок по теме «${l.title}». Если позанимались, засчитайте занятие.`;
+        return el("section", { class: "mlc-card mlc-lesson" }, el("p", { style: "margin:0", text }),
+          el("div", { class: "mlc-row" },
+            button("Засчитать", async () => {
+              const t = await call("topic", { id: l.topic });
+              await quiet("lessonDone");
+              state.lesson = null;
+              if (!t) return;
+              state.exercise = null; state.topic = t; state.showGoal = false;
+              state.studyMinutes = { topic: t.id, value: nearestMinutes(l.found ? l.minutes : 30) };
+              state.note = t.materials.length ? "Проверьте материал и минуты внизу темы и нажмите «Записать»." : "У этой темы нет материалов: занятие можно записать на сайте.";
+            }, "mlc-primary"),
+            button("Не засчитывать", async () => { await quiet("lessonDone"); state.lesson = null; }, "mlc-ghost")));
       }
 
       function render() {
@@ -676,6 +737,7 @@ export function activate(ctx) {
           parts.push(viewConnect(s));
         } else {
           parts.push(viewHeader(s));
+          if (state.lesson) { const b = viewLesson(state.lesson); if (b) parts.push(b); }
           parts.push(state.exercise ? viewExercise(s, state.exercise) : state.topic ? viewTopic(s, state.topic) : viewWeek(s, state.week));
         }
         root.replaceChildren(...parts);
@@ -696,7 +758,8 @@ export function activate(ctx) {
   ctx.registerSettings((container) => {
     container.append(
       el("p", { text: "Плагин клуба «Учим ML» (ml.llm-validator.com). Подключение, темы недели, материалы и задания на странице «Клуб»." }),
-      el("p", { text: "Что уходит на сайт: запросы с токеном этого устройства. Что получает агент урока: темы, материалы каталога клуба и условия заданий без ответов. Отключить устройство можно на странице «Клуб» или в настройках сайта." }),
+      el("p", { text: "Что уходит на сайт: запросы с токеном этого устройства, а для статистики клуба, как на сайте: какие темы вы открыли, когда начали урок и сколько минут страница «Клуб» была активна. Что получает агент урока: темы, материалы каталога клуба и условия заданий без ответов. Отключить устройство можно на странице «Клуб» или в настройках сайта." }),
+      el("p", { text: "Чтобы подсказать минуты для «Засчитать занятие», плагин смотрит в LearnHarness только время начала и последнего сообщения урока. Текст уроков он не читает и никуда не отправляет." }),
       el("button", { class: "mlc-btn", type: "button", onclick: () => ctx.app.openView("club") }, "Открыть страницу «Клуб»"),
     );
     return () => container.replaceChildren();

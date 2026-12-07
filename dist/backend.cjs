@@ -23,6 +23,9 @@ const PART_RE = /^[\w-]{1,20}$/;
 const MAX_ANSWER = 60_000;
 const MAX_TOOL_TEXT = 24_000;
 const ID_RE = /^[\w-]{1,60}$/;
+// Начатый урок помним сутки: позже подсказка «засчитать занятие» уже не к месту.
+const LESSON_FILE = "lesson.json";
+const LESSON_TTL_MS = 24 * 3600_000;
 
 const MESSAGES = {
   not_connected: "Плагин не подключён к аккаунту клуба. Откройте страницу «Клуб» и нажмите «Подключить».",
@@ -324,6 +327,37 @@ function createClub(ctx, deps = {}) {
       throw e;
     }
   }
+  // Урок с агентом: плагин запоминает, когда ученик нажал «Начать урок», и по списку уроков LearnHarness
+  // (ctx.learning.listSessions: только время создания и последнего изменения, без текста) подсказывает минуты
+  // для «Засчитать занятие». Сам ничего не засчитывает: записывает ученик кнопкой. Запись живёт в файле плагина,
+  // чтобы подсказка пережила перезапуск приложения.
+  const lessonPath = () => path.join(ctx.dataDirectory, LESSON_FILE);
+  function readLesson() {
+    try {
+      const r = JSON.parse(fs.readFileSync(lessonPath(), "utf8"));
+      if (r && ID_RE.test(String(r.topic)) && Number.isFinite(r.at) && now() - r.at < LESSON_TTL_MS) return { topic: String(r.topic), title: String(r.title || "").slice(0, 200), at: r.at };
+    } catch { /* записи нет */ }
+    return null;
+  }
+  function clearLesson() {
+    try { fs.rmSync(lessonPath(), { force: true }); } catch { /* нечего удалять */ }
+  }
+  function lessonCheck() {
+    const l = readLesson();
+    if (!l) { clearLesson(); return null; }
+    let session = null;
+    try {
+      const list = ctx.learning && typeof ctx.learning.listSessions === "function" ? ctx.learning.listSessions() : [];
+      for (const c of Array.isArray(list) ? list : []) {
+        const a = Date.parse(c && c.createdAt), b = Date.parse(c && c.updatedAt);
+        if (!Number.isFinite(a) || !Number.isFinite(b) || a < l.at - 120_000 || a > l.at + LESSON_TTL_MS) continue;
+        if (!session || a < session.a) session = { a, b, busy: !!c.busy };
+      }
+    } catch { /* без списка уроков подскажем без минут */ }
+    const minutes = session ? Math.max(0, Math.round((session.b - session.a) / 60_000)) : null;
+    return { topic: l.topic, title: l.title, startedAt: new Date(l.at).toISOString(), minutes, busy: session ? session.busy : false, found: !!session };
+  }
+
   const exPath = (id, part) => {
     if (!ID_RE.test(String(id)) || (part !== undefined && !PART_RE.test(String(part)))) throw new ClubError("bad_request");
     return `/exercises/${encodeURIComponent(id)}${part === undefined ? "" : `/parts/${encodeURIComponent(part)}`}`;
@@ -371,6 +405,18 @@ function createClub(ctx, deps = {}) {
       const m = crypto.createHash("sha256").update(String(mark ?? "")).digest("hex");
       return once(`${id}/${part}/recheck/${m}`, (key) => request("POST", p, { key }, true, SUBMIT_TIMEOUT_MS));
     },
+    activity: (input) => {
+      const body = {};
+      if (input.event !== undefined) {
+        if (input.event !== "topic_open" && input.event !== "lesson_start") return Promise.reject(new ClubError("bad_request"));
+        if (!ID_RE.test(String(input.topic))) return Promise.reject(new ClubError("bad_request"));
+        body.event = input.event;
+        body.topic = String(input.topic);
+      }
+      const sec = Math.round(Number(input.activeSec));
+      if (Number.isFinite(sec) && sec > 0) body.activeSec = Math.min(sec, 120);
+      return request("POST", "/activity", body, true);
+    },
     guide: (slug) => {
       if (!/^[a-z0-9-]{1,80}$/.test(String(slug))) return Promise.reject(new ClubError("bad_request"));
       return request("GET", `/guides/${encodeURIComponent(slug)}`, undefined, true);
@@ -400,6 +446,17 @@ function createClub(ctx, deps = {}) {
     materialStatus: safe((i) => api.materialStatus(i.id, i.status)),
     study: safe((i) => api.study(i.materialId, i.minutes)),
     topicStatus: safe((i) => api.topicStatus(i.id, i.status ?? null)),
+    // Аналитика страницы «Клуб», как у сайта: открытие темы, начало урока, активное время. Отметок не меняет.
+    activity: safe((i) => api.activity(i)),
+    lessonStart: safe(async (i) => {
+      if (!ID_RE.test(String(i.id))) throw new ClubError("bad_request");
+      fs.mkdirSync(ctx.dataDirectory, { recursive: true, mode: 0o700 });
+      fs.writeFileSync(lessonPath(), JSON.stringify({ topic: String(i.id), title: String(i.title || "").slice(0, 200), at: now() }), { mode: 0o600 });
+      try { await api.activity({ event: "lesson_start", topic: i.id }); } catch { /* старый сайт или нет связи: урок всё равно запомнили */ }
+      return { ok: true };
+    }),
+    lessonCheck: safe(() => lessonCheck()),
+    lessonDone: safe(() => { clearLesson(); return { ok: true }; }),
     exercise: safe((i) => api.exercise(i.id)),
     // Сдача задания: только кнопкой ученика на странице «Клуб». Агенту инструмента сдачи нет.
     submit: safe((i) => api.submit(i.id, i.part, i.answer)),

@@ -195,7 +195,7 @@ test("файл токена от другого сайта не использу
 test("activate: регистрирует операции и снимает их при выключении", async () => {
   const ctx = fakeCtx();
   const off = backend.activate(ctx);
-  assert.deepEqual(Object.keys(ctx.handlers).sort(), ["cancel", "connect", "disconnect", "exercise", "guide", "materialOpen", "materialStatus", "progress", "recheck", "status", "study", "submit", "topic", "topicStatus", "week"]);
+  assert.deepEqual(Object.keys(ctx.handlers).sort(), ["activity", "cancel", "connect", "disconnect", "exercise", "guide", "lessonCheck", "lessonDone", "lessonStart", "materialOpen", "materialStatus", "progress", "recheck", "status", "study", "submit", "topic", "topicStatus", "week"]);
   off();
   assert.deepEqual(Object.keys(ctx.handlers), []);
 });
@@ -204,7 +204,9 @@ test("в дистрибутиве токен пишется только в .env
   const src = fs.readFileSync(path.join(__dirname, "..", "dist", "backend.cjs"), "utf8");
   assert.ok(!/console\./.test(src), "нет вывода в лог");
   assert.ok(!/process\.env\.[A-Z_]+\s*=/.test(src), "ничего не пишем в окружение");
-  assert.equal((src.match(/writeFileSync\(/g) || []).length, 1, "одна запись на диск");
+  // Две записи на диск: токен (через временный файл в .env.mlclub) и время начала урока (lesson.json, без токена).
+  const writes = src.match(/writeFileSync\([^,]+/g) || [];
+  assert.deepEqual(writes, ["writeFileSync(tmp", "writeFileSync(lessonPath()"], "записи на диск только токена и начала урока");
   const main = fs.readFileSync(path.join(__dirname, "..", "dist", "main.js"), "utf8");
   assert.ok(!/innerHTML|insertAdjacentHTML|outerHTML/.test(main), "страница не вставляет HTML строкой");
 });
@@ -303,4 +305,37 @@ test("песочница Python: wasm и stdlib только из сверенн
     assert.equal(await (await self.fetch(BASE + name)).text(), "сверенная копия");
   }
   assert.deepEqual(net, []);
+});
+
+test("аналитика: на сайт уходят только событие, тема и минуты; время урока берётся из списка уроков без текста", async () => {
+  let clock = Date.parse("2026-12-07T10:00:00Z");
+  const bodies = [];
+  const { ctx, club, site } = await connected({ "POST /activity": (init) => { bodies.push(JSON.parse(init.body)); return [200, { ok: true }]; } });
+  await club.handlers.activity({ activeSec: 9999, extra: "секрет" });
+  await club.handlers.activity({ event: "topic_open", topic: "py-basics" });
+  await assert.rejects(club.handlers.activity({ event: "hack", topic: "py-basics" }));
+  await assert.rejects(club.handlers.activity({ event: "topic_open", topic: "../x" }));
+  assert.deepEqual(bodies, [{ activeSec: 120 }, { event: "topic_open", topic: "py-basics" }]);
+  assert.ok(site.log.every((r) => !String(r.init.body || "").includes("секрет")));
+
+  // Урок: без записи о начале подсказки нет; после «Начать урок» минуты по первому уроку, созданному после нажатия.
+  const club2 = createClub(Object.assign(ctx, {
+    learning: { listSessions: () => [
+      { id: "old", title: "Старый урок", createdAt: "2026-12-07T08:00:00Z", updatedAt: "2026-12-07T09:00:00Z", busy: false },
+      { id: "new", title: "Урок", createdAt: "2026-12-07T10:01:00Z", updatedAt: "2026-12-07T10:38:00Z", busy: true },
+    ] },
+  }), { fetch: site.fetch, env, now: () => clock });
+  assert.equal(await club2.handlers.lessonCheck({}), null);
+  await club2.handlers.lessonStart({ id: "py-basics", title: "Основы Python" });
+  assert.deepEqual(bodies.at(-1), { event: "lesson_start", topic: "py-basics" });
+  const l = await club2.handlers.lessonCheck({});
+  assert.deepEqual({ topic: l.topic, title: l.title, minutes: l.minutes, busy: l.busy, found: l.found }, { topic: "py-basics", title: "Основы Python", minutes: 37, busy: true, found: true });
+  assert.ok(!JSON.stringify(l).includes("Урок\""), "название и текст уроков не отдаются");
+  await club2.handlers.lessonDone({});
+  assert.equal(await club2.handlers.lessonCheck({}), null);
+  // Через сутки подсказка пропадает сама.
+  await club2.handlers.lessonStart({ id: "py-basics", title: "Основы Python" });
+  clock += 25 * 3600_000;
+  assert.equal(await club2.handlers.lessonCheck({}), null);
+  await assert.rejects(club2.handlers.lessonStart({ id: "../x" }));
 });
